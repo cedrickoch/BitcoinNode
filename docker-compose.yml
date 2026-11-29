@@ -21,17 +21,33 @@ services:
         security_opt: ["no-new-privileges:true"]
         pids_limit: 300
         # no mem_limit: initial block sync and snapshot import have RAM spikes
-        command: ["-printtoconsole", "-rpcbind=0.0.0.0", "-rpcallowip=172.28.0.0/24", "-txindex=1"]
+        # -listenonion defaults to 1, which makes bitcoind dial 127.0.0.1:9051
+        # forever when no tor sidecar shares the netns; private mode re-enables it
+        # -rest is required: electrs >= 0.12 indexes through bindex, which reads
+        # /rest/* and fails with a 404 (not a warning) when REST is disabled
+        command: ["-printtoconsole", "-rpcbind=0.0.0.0", "-rpcallowip=172.28.0.0/24", "-txindex=1", "-listenonion=0", "-rest=1"]
 
     electrs:
       image: 4324363/electrs:v0.12.0-arm64
       container_name: electrs
-      user: "1000:1000" # not root; reads the cookie file owned by uid 1000
+      # The image has no db dir at all and its VOLUME makes /home/bitcoin a tmpfs
+      # owned by root, so root creates the index dir, takes ownership, then drops
+      # to 1000:1000 (also the cookie owner) before electrs runs. HOME points at
+      # /home/bitcoin so electrs reads /home/bitcoin/.electrs/config.toml instead
+      # of probing /root, which is mode 0700 and untraversable for uid 1000.
+      user: "root" # only for the two prep commands below; electrs itself runs as 1000
       cap_drop: [ALL]
+      # CHOWN+FOWNER for the chown -R on an existing root-owned volume,
+      # DAC_OVERRIDE to create the dir under a root-owned mount, SETUID/SETGID
+      # for the setpriv drop
+      cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
       security_opt: ["no-new-privileges:true"]
       pids_limit: 300
       # no mem_limit: initial indexing has big RAM spikes
-      command: ["/usr/bin/electrs"] 
+      command: >
+        sh -c 'mkdir -p /home/bitcoin/db /home/bitcoin/.electrs &&
+        chown -R 1000:1000 /home/bitcoin/db /home/bitcoin/.electrs &&
+        exec setpriv --reuid=1000 --regid=1000 --clear-groups /usr/bin/electrs'
       networks:
         - default
         - core
@@ -45,6 +61,7 @@ services:
           soft: 65536
           hard: 65536
       environment:
+          - HOME=/home/bitcoin # keep electrs' config probe inside the mounted volume
           - ELECTRS_DAEMON_DIR=/home/bitcoin/.bitcoin/ # Specify the directory since running in testnet mode we will have a different dir structure
           - ELECTRS_DAEMON_RPC_ADDR=bitcoin:8332 # Need to match the port as well
           - ELECTRS_DAEMON_P2P_ADDR=bitcoin:8333 # Need to match the port as well
@@ -73,6 +90,7 @@ services:
 
     api:
       environment:
+        MEMPOOL_NETWORK: "mainnet" # selects migrations, address parsers and coinbase value
         MEMPOOL_BACKEND: "electrum"
         ELECTRUM_HOST: electrs
         ELECTRUM_PORT: "50001"
@@ -110,7 +128,15 @@ services:
         MYSQL_USER: "mempool"
         MYSQL_PASSWORD: "mempool"
         MYSQL_ROOT_PASSWORD: "admin"
-      image: mariadb
+        # upgrade the data dir on a major bump instead of refusing to start
+        MARIADB_AUTO_UPGRADE: "1"
+      # pinned, never floating, and below the 12.1 rename: 12.1 changed the
+      # generated name for anonymous foreign keys from `<table>_ibfk_<n>` to a
+      # bare `<n>`, which mempool's `DROP FOREIGN KEY IF EXISTS blocks_ibfk_1`
+      # does not match, so its schema-6 migration fails on a fresh database.
+      # 12.0 is the newest series that still emits the old name. Bumping past it
+      # needs https://github.com/mempool/mempool/issues (FK name is hardcoded).
+      image: mariadb:12.0
       user: "root" # entrypoint needs root: it chowns the data dir and drops to the mysql user
       cap_drop: [ALL]
       cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
