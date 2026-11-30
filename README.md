@@ -51,12 +51,12 @@ The following ports are exposed to the host and can be reached from other device
 | **3333** | public-pool | Stratum mining port. Point your Bitaxe or other miner here (e.g. `stratum+tcp://<node-ip>:3333`). |
 | **3334** | public-pool | Secondary Stratum port (e.g. for a different difficulty or miner group). |
 | **50001** | electrs | Electrum server port. Connect your wallet software (e.g. Sparrow, BlueWallet, Electrum) to `<node-ip>:50001` to use your own node for transaction lookups and broadcasting. |
+| **8501** | btctrack | Wallet analytics UI. Open in a browser to trace on-chain history for your own addresses. |
 
-The table describes the default mode. Test network mode publishes a different
-set: **40001** (electrs) and **44224** (electrs metrics) replace 50001, and
-**9090** (Prometheus UI) is exposed directly. It does not publish the mining
-ports 3333/3334 nor 8501, since it has no miner or analytics service. The import
-mode publishes nothing, being one-shot.
+The table describes the default mode. Test network mode publishes the same
+services, but on the sanctioned testnet4 ports: **40001** instead of 50001 for
+electrs, **44224** for its metrics, and **9090** (Prometheus UI) exposed
+directly. The import mode publishes nothing, being one-shot.
 
 ### Connecting external devices
 
@@ -103,22 +103,27 @@ Step by step instructions:
 
 ## Run modes
 
-The stack has one default mode and three alternative modes. Each alternative
-lives in its own overlay file and is brought up **on its own** — the overlays
-are not stacked on the default file, because each one already defines the whole
-stack. Always run one mode at a time; two at once share the same volume names
-and will reconfigure each other.
+The stack has one default mode and four alternative modes. Some modes are
+complete files brought up **on their own**; the two private modes are overlays
+that are stacked on their non-private counterpart. Always run one mode at a
+time; two at once share the same volume names and will reconfigure each other.
 
 Run `scripts/check-overlay-parity.sh` after changing any compose file. It
 verifies every overlay still carries the hardening baseline of the default mode
 and exits non-zero on drift. See `docs/hardening-baseline.md`.
 
-| Mode | File | Purpose |
+| Mode | File(s) | Purpose |
 | --- | --- | --- |
 | Default | `docker-compose.yml` | Mainnet node with explorer, monitoring and solo mining. |
-| Private | `docker-compose.private.yml` | Default mode (stacked) with all peer traffic routed through Tor. |
+| Private | `docker-compose.yml` + `docker-compose.private.yml` | Default mode with all peer traffic routed through Tor. |
 | Test network | `docker-compose-testnet4.yml` | Throwaway testnet4 node for trying changes before mainnet. |
+| Test network private | `docker-compose-testnet4.yml` + `docker-compose-testnet4.private.yml` | Test network mode with all peer traffic routed through Tor. |
 | Snapshot import | `docker-compose-import.yml` | One-shot bootstrap that loads a UTXO snapshot into `bitcoin_data`. |
+
+Overlays are **not** self-contained. `docker-compose.private.yml` alone gives
+you a mainnet RPC port with a testnet4-less stack; `docker-compose-testnet4.private.yml`
+alone even parses cleanly but silently drops `-testnet4`. Always pass the base
+file first.
 
 ### Default mode
 
@@ -129,8 +134,11 @@ docker compose down           # stop
 
 ### Test network (testnet4)
 
-Runs the same services as the default mode against testnet4, on ports 40001 and
-44224 instead of 50001. Use it to try a change without waiting for a mainnet sync.
+Runs the same services as the default mode against testnet4, with electrs
+published on 40001/44224 instead of 50001 and Prometheus on 9090. Use it to try a
+change without waiting for a mainnet sync. The solo mining pool, the exporters and
+the analytics UI run too, so a miner or wallet can be pointed at the testnet4
+stack the same way as at the default one.
 
 ```sh
 docker compose -f docker-compose-testnet4.yml up -d    # start
@@ -139,7 +147,125 @@ docker compose -f docker-compose-testnet4.yml down     # stop
 
 Testnet4 data and mainnet data share the `bitcoin_data` volume, so switching
 between them re-syncs rather than merging the two chains. Expect a fresh sync
-each time you switch.
+each time you switch. The Electrum index in `electrs_data` is chain-specific too,
+so it is rescanned or rebuilt after a switch as well.
+
+#### If electrs fails with `PermissionDenied` on its db dir
+
+electrs runs as uid 1000, but the `electrs_data` volume can end up owned by root
+(older images, or a volume first created by a root container). electrs then dies
+with `failed to open index` / `Failed to create RocksDB directory: Permission
+denied`. The compose files fix ownership on start, but only at the `/home/bitcoin/db`
+path. For a volume that is already broken, chown it once:
+
+```sh
+docker run --rm -u root -v bitcoin_node_electrs_data:/home/bitcoin/db \
+  alpine:3 chown -R 1000:1000 /home/bitcoin/db
+```
+
+Check the volume name with `docker volume ls` if your directory is not named
+`bitcoin_node`; the compose project name prefixes it. Keeping the data is worth
+it — electrs has to re-index from genesis otherwise.
+
+#### If electrs fails with `Failed to read configuration file /root/.electrs/config.toml`
+
+electrs probes `$HOME/.electrs/config.toml` as a config file. It derives `$HOME`
+from its uid, and when the passwd entry is not usable inside the container it
+falls back to `/root`. That path is mode 0700, so uid 1000 cannot even stat it and
+the probe — although documented as optional — turns into a hard
+`Permission denied`. `/home/bitcoin/.electrs` would otherwise be ignored, because
+only the derived home is probed.
+
+The `electrs` service therefore sets `HOME=/home/bitcoin`, which keeps the config
+probe inside the volume that is already mounted there, and creates
+`/home/bitcoin/.electrs` in its start-up shim alongside `/home/bitcoin/db`. That is
+self-contained: no rebuild of another image is needed, and any
+`/home/bitcoin/.electrs/config.toml` you add later is picked up and survives
+restarts with the volume.
+
+For a stack started before this existed, recreate the service so the shim and the
+new variable apply:
+
+```sh
+docker compose up -d --force-recreate electrs
+```
+
+#### If the backend aborts with `Cannot change column 'id': used in a foreign key constraint`
+
+This is the mempool schema-version-6 step. It has to narrow `pools.id` to
+`smallint` while the anonymous `blocks.pool_id` foreign key still points at it, so
+it first runs `ALTER TABLE blocks DROP FOREIGN KEY IF EXISTS \`blocks_ibfk_1\``.
+That name only matches MariaDB up to 12.0: in 12.1 an anonymous foreign key is
+named just `1` (`dict_create_add_foreign_id`, moved from `dict0crea.inl` into
+`ha_innodb.cc`), so the drop is a no-op, MariaDB refuses the type change, and
+because the step is neither transactional nor version-bumped until the end, every
+retry fails identically.
+
+The `db` service is therefore pinned to `mariadb:12.0` — the newest series below
+the rename, so the migration keeps working — instead of floating `mariadb`, so a
+`pull` cannot silently move the server under the schema. An already
+half-migrated volume does not heal from pinning, so clear it and let mempool
+build the schema from scratch. Losing it is cheap, the explorer re-indexes on its
+own:
+
+```sh
+docker compose -f docker-compose-testnet4.yml down
+docker volume rm bitcoin_node_mempool_db   # check the name with docker volume ls
+docker compose -f docker-compose-testnet4.yml up -d
+```
+
+If you would rather keep the database, drop the foreign key before letting the
+backend retry:
+
+```sh
+docker compose -f docker-compose-testnet4.yml exec db \
+  mariadb -pmempool mempool -e 'SHOW CREATE TABLE blocks\G'   # read the real FK name
+
+docker compose -f docker-compose-testnet4.yml exec db \
+  mariadb -pmempool mempool -e 'ALTER TABLE blocks DROP FOREIGN KEY `1`'
+```
+
+Then `docker compose -f docker-compose-testnet4.yml up -d api`. The migration
+adds the foreign key back itself, with `pool_id` widened to match.
+
+On MariaDB 12.1 and newer the constraint is named `1`, so use that name in the
+`DROP FOREIGN KEY`; on 12.0 and older it is `blocks_ibfk_1`. `SHOW CREATE TABLE`
+always shows the name in use, so read it instead of assuming. Bumping MariaDB
+across 12.1 therefore needs either the manual drop above or a volume reset —
+pointing the pin at 12.1 or 12.2.2 alone does not help.
+
+#### Test network in private mode (Tor)
+
+Same testnet4 stack, but all peer-to-peer traffic is routed through Tor exactly
+as in the mainnet private mode. The base file comes first and the overlay second:
+
+```sh
+# start on testnet4 with Tor
+docker compose -f docker-compose-testnet4.yml -f docker-compose-testnet4.private.yml up -d
+
+# stop again (same files, in the same order)
+docker compose -f docker-compose-testnet4.yml -f docker-compose-testnet4.private.yml down
+```
+
+The overlay only adds what privacy requires (`-proxy`, `-onlynet=onion`, the
+onion bind on port **48334**, the `tor` sidecar and `tor_data` volume) and
+repeats the testnet4 chain flags, because a `command:` list in an overlay
+replaces the base list instead of extending it. Testnet4 private mode shares the
+`tor_data` volume with mainnet private mode, so the onion address is stable but
+the chain behind it changes with the mode.
+
+Verify with the testnet4 ports, in the same way as for mainnet:
+
+- `docker logs bitcoind | grep -i tor` shows `Got tor service ID ...`
+- `docker exec -u bitcoin bitcoind bitcoin-cli -testnet4 getnetworkinfo` shows
+  `ipv4` and `ipv6` as `"reachable": false` and only an `.onion` address
+- `docker exec -u bitcoin bitcoind bitcoin-cli -testnet4 getpeerinfo | grep '"network"'`
+  lists only `onion` peers
+
+Running `docker-compose-testnet4.private.yml` **without** the testnet4 base file
+still starts, but produces a mainnet node with a Tor proxy, because the only
+`-testnet4` in the pair lives in the base file's `command:`. If `getblockchaininfo`
+reports `"chain": "main"`, that is what happened.
 
 ### Snapshot import
 
@@ -171,13 +297,34 @@ keeps being scraped by the default mode.
 
 ### Reverting to the default mode
 
+Stop whichever testnet4 variant is running, with **both** files if it was the
+private one:
+
 ```sh
-docker compose -f docker-compose-testnet4.yml down
+docker compose -f docker-compose-testnet4.yml down                                  # plain testnet4
+docker compose -f docker-compose-testnet4.yml -f docker-compose-testnet4.private.yml down  # testnet4 private
+```
+
+Then start the default mode again:
+
+```sh
 docker compose up -d
 ```
 
+Switching only some services, or switching from a private run to a non-private
+one, leaves the `tor` sidecar behind. Compose then warns
+`Found orphan containers (tor) for this project` and `tor` keeps holding the
+shared netns until removed. Either bring the whole mode down as shown above, or
+clean up the leftover explicitly:
+
+```sh
+docker compose -f docker-compose-testnet4.yml up -d --remove-orphans
+```
+
 For private mode, see the next section: either comment the `COMPOSE_FILE=` line
-back out in `.env` or run `docker compose -f docker-compose.yml up -d`.
+back out in `.env` or run `docker compose -f docker-compose.yml up -d`. The same
+applies to the testnet4 `COMPOSE_FILE=` alternative: comment it out, or always
+name the files with `-f`.
 
 ## Private mode (Tor)
 
@@ -197,11 +344,19 @@ By default the node talks to other Bitcoin peers over the normal internet, so ev
 
 To always start in private mode, uncomment the `COMPOSE_FILE=` line in `.env`. After that, a plain `docker compose up -d` uses Tor. To go back to normal mode, comment it out again, or run `docker compose -f docker-compose.yml up -d`. Switching modes recreates the bitcoind container.
 
+The same works on testnet4 with `docker-compose-testnet4.private.yml`; see
+[Test network in private mode](#test-network-in-private-mode-tor) for the exact
+pair of files. Note `.env` accepts only one `COMPOSE_FILE=` line, so mainnet and
+testnet4 private mode cannot both be the default — pick one or use `-f`.
+
 Verify that private mode is active:
 
 - `docker logs bitcoind | grep -i tor` shows `Got tor service ID ...` and the node's `.onion` address
 - `docker exec -u bitcoin bitcoind bitcoin-cli getnetworkinfo` shows `ipv4` and `ipv6` as `"reachable": false`, and only an `.onion` address under `localaddresses`
 - `docker exec -u bitcoin bitcoind bitcoin-cli getpeerinfo | grep '"network"'` lists only `onion` peers
+
+On testnet4, append `-testnet4` to each `bitcoin-cli` invocation so the CLI talks
+to the testnet4 RPC port instead of mainnet's.
 
 ## Stop node
 

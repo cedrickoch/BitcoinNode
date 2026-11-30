@@ -1,47 +1,77 @@
+
 services:
     bitcoin:
         image: 4324363/bitcoind:32.1
         container_name: bitcoind
-        stop_grace_period: 5m # let bitcoind flush its UTXO cache
+        # bitcoind flushes its UTXO cache on shutdown; the 10s default SIGKILLs
+        # it mid-flush and forces a long reindex on the next start
+        stop_grace_period: 5m
         volumes:
             - bitcoin_data:/home/bitcoin/.bitcoin
+        environment:
+          - UID=1000
+          - GID=1000
         networks:
           - core
         cap_drop: [ALL]
-        # our image's entrypoint starts as root, chowns the data dir, then drops
-        # to the bitcoin user; those caps come back even with the rest dropped
+        # entrypoint starts as root and drops to the bitcoin user (gosu), and
+        # chowns/chmods the data dir (chmod needs FOWNER once the dir belongs
+        # to bitcoin), so those caps come back even with the rest dropped
         cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
         security_opt: ["no-new-privileges:true"]
         pids_limit: 300
         # no mem_limit: initial block sync and snapshot import have RAM spikes
-        command: ["-printtoconsole", "-testnet4", "-rpcbind=0.0.0.0","-rpcport=48332", "-rpcallowip=172.28.0.0/24", "-txindex=1"]
+        # testnet4: own chain, RPC on 48332 (its default), cookie under testnet4/
+        # -listenonion off: no tor sidecar in this mode, see docker-compose.private.yml
+        # -rest is required: electrs >= 0.12 indexes through bindex, which reads
+        # /rest/* and fails with a 404 (not a warning) when REST is disabled
+        command: ["-printtoconsole", "-testnet4", "-rpcbind=0.0.0.0", "-rpcport=48332", "-rpcallowip=172.28.0.0/24", "-txindex=1", "-listenonion=0", "-rest=1"]
 
     electrs:
       image: 4324363/electrs:v0.12.0-arm64
       container_name: electrs
-      user: "1000:1000" # not root; reads the cookie file owned by uid 1000
+      # The image has no db dir at all and its VOLUME makes /home/bitcoin a tmpfs
+      # owned by root, so root creates the index dir, takes ownership, then drops
+      # to 1000:1000 (also the cookie owner) before electrs runs. HOME points at
+      # /home/bitcoin so electrs reads /home/bitcoin/.electrs/config.toml instead
+      # of probing /root, which is mode 0700 and untraversable for uid 1000.
+      user: "root" # only for the two prep commands below; electrs itself runs as 1000
       cap_drop: [ALL]
+      # CHOWN+FOWNER for the chown -R on an existing root-owned volume,
+      # DAC_OVERRIDE to create the dir under a root-owned mount, SETUID/SETGID
+      # for the setpriv drop
+      cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
       security_opt: ["no-new-privileges:true"]
       pids_limit: 300
       # no mem_limit: initial indexing has big RAM spikes
-      command: ["/usr/bin/electrs", "--network=testnet4"] # Already set in testnet mode
+      # --network=testnet4 is kept here because the shim below replaces the argv
+      command: >
+        sh -c 'mkdir -p /home/bitcoin/db /home/bitcoin/.electrs &&
+        chown -R 1000:1000 /home/bitcoin/db /home/bitcoin/.electrs &&
+        exec setpriv --reuid=1000 --regid=1000 --clear-groups /usr/bin/electrs --network=testnet4'
       networks:
         - default
         - core
       ports:
-        - "40001:40001" # For the electrs RPC API on testnet4
-        - "44224:44224" # Promeetheus metrics
+        - "40001:50001" # Sanctioned testnet4 host port; electrs listens on its usual 50001 inside
+        - "44224:4224" # Electrs monitoring, published on the sanctioned testnet4 host port
       volumes:
         - electrs_data:/home/bitcoin
         - bitcoin_data:/home/bitcoin/.bitcoin:ro
+      ulimits:
+        nofile:
+          soft: 65536
+          hard: 65536
       environment:
+          - HOME=/home/bitcoin # keep electrs' config probe inside the mounted volume
           - ELECTRS_DAEMON_DIR=/home/bitcoin/.bitcoin/ # Specify the directory since running in testnet mode we will have a different dir structure
           - ELECTRS_DAEMON_RPC_ADDR=bitcoin:48332 # Need to match the port as well
           - ELECTRS_DAEMON_P2P_ADDR=bitcoin:48333 # Need to match the port as well
           - ELECTRS_DAEMON_RPC_COOKIE=/home/bitcoin/.bitcoin/testnet4/.cookie # Need to match the cookie file
           - ELECTRS_DB_DIR=/home/bitcoin/db
-          - ELECTRS_ELECTRUM_RPC_ADDR=electrs:40001
-          - ELECTRS_MONITORING_ADDR=electrs:44224
+          - ELECTRS_ELECTRUM_RPC_ADDR=electrs:50001
+          - ELECTRS_MONITORING_ADDR=electrs:4224
+          - ELECTRS_PARALLELISM=1
       depends_on:
         - bitcoin
 
@@ -50,7 +80,6 @@ services:
         FRONTEND_HTTP_PORT: "8080"
         BACKEND_MAINNET_HTTP_HOST: "api"
       image: mempool/frontend:v3.3.1
-      container_name: mempool-frontend
       user: "1000:1000"
       cap_drop: [ALL]
       security_opt: ["no-new-privileges:true"]
@@ -63,13 +92,14 @@ services:
 
     api:
       environment:
+        MEMPOOL_NETWORK: "testnet4" # selects migrations, address parsers and coinbase value
         MEMPOOL_BACKEND: "electrum"
         ELECTRUM_HOST: electrs
-        ELECTRUM_PORT: "40001"
+        ELECTRUM_PORT: "50001"
         ELECTRUM_TLS: "false"
         CORE_RPC_HOST: bitcoin
         CORE_RPC_PORT: "48332"
-        CORE_RPC_COOKIE: true
+        CORE_RPC_COOKIE: "true"
         CORE_RPC_COOKIE_PATH: "/home/bitcoin/.bitcoin/testnet4/.cookie"
         DATABASE_ENABLED: "true"
         DATABASE_HOST: "db"
@@ -77,8 +107,8 @@ services:
         DATABASE_USERNAME: "mempool"
         DATABASE_PASSWORD: "mempool"
         STATISTICS_ENABLED: "true"
+        MEMPOOL_POLL_RATE_MS: "20000" # Optimized CPU load from 100% to 20%
       image: mempool/backend:v3.3.1
-      container_name: mempool-backend
       user: "1000:1000" # not root; reads the cookie file owned by uid 1000
       networks:
         - default
@@ -100,8 +130,15 @@ services:
         MYSQL_USER: "mempool"
         MYSQL_PASSWORD: "mempool"
         MYSQL_ROOT_PASSWORD: "admin"
-      image: mariadb
-      container_name: mempool-db
+        # upgrade the data dir on a major bump instead of refusing to start
+        MARIADB_AUTO_UPGRADE: "1"
+      # pinned, never floating, and below the 12.1 rename: 12.1 changed the
+      # generated name for anonymous foreign keys from `<table>_ibfk_<n>` to a
+      # bare `<n>`, which mempool's `DROP FOREIGN KEY IF EXISTS blocks_ibfk_1`
+      # does not match, so its schema-6 migration fails on a fresh database.
+      # 12.0 is the newest series that still emits the old name. Bumping past it
+      # needs https://github.com/mempool/mempool/issues (FK name is hardcoded).
+      image: mariadb:12.0
       user: "root" # entrypoint needs root: it chowns the data dir and drops to the mysql user
       cap_drop: [ALL]
       cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
@@ -119,6 +156,8 @@ services:
       read_only: true
       tmpfs: [/tmp]
       pids_limit: 200
+      environment:
+        GF_USERS_ALLOW_SIGN_UP: "false"
       restart: always
       ports:
         - 3000:3000
@@ -131,6 +170,7 @@ services:
       security_opt: ["no-new-privileges:true"]
       pids_limit: 200
       restart: always
+      # published here so the throwaway testnet4 metrics can be inspected directly
       ports:
         - 9090:9090
       volumes:
@@ -152,6 +192,38 @@ services:
         - /sys:/host/sys:ro
         - /:/rootfs:ro
 
+    json_exporter:
+      image: quay.io/prometheuscommunity/json-exporter:latest
+      cap_drop: [ALL]
+      security_opt: ["no-new-privileges:true"]
+      pids_limit: 50
+      restart: always
+      command:
+        - '--config.file=/config.yml'
+      volumes:
+        - ./bitaxe/json_exporter/config.yml:/config.yml
+
+    bitcoind_exporter:
+      image: ghcr.io/primexz/bitcoind-exporter:latest
+      networks:
+        - default
+        - core
+      user: "1000:1000" # to read the bitcoind cookie file (owned by uid 1000)
+      cap_drop: [ALL]
+      security_opt: ["no-new-privileges:true"]
+      pids_limit: 100
+      restart: always
+      environment:
+        RPC_ADDRESS: "http://bitcoin:48332"
+        # Cookie auth — same rotating cookie the other services use, so we don't
+        # have to set rpcuser/rpcpassword on bitcoind (which would disable it).
+        RPC_COOKIE_FILE: "/home/bitcoin/.bitcoin/testnet4/.cookie"
+        METRIC_PORT: "9332"
+      volumes:
+        - bitcoin_data:/home/bitcoin/.bitcoin:ro
+      depends_on:
+        - bitcoin
+
     cadvisor:
       image: gcr.io/cadvisor/cadvisor:latest
       container_name: cadvisor
@@ -163,6 +235,52 @@ services:
       - /var/run:/var/run:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
+
+    public-pool:
+      image: 4324363/public-pool:arm64
+      networks:
+        - core
+      cap_drop: [ALL]
+      # root must read the mode-0600 bitcoind cookie (owned by uid 1000);
+      # DAC_READ_SEARCH grants read-only bypass, app-dir writes stay owner-based
+      cap_add: [DAC_READ_SEARCH]
+      security_opt: ["no-new-privileges:true"]
+      pids_limit: 200
+      restart: always
+      # overrides the mounted ./public-pool/.env, which points at mainnet RPC.
+      # public-pool only knows mainnet|testnet|regtest; testnet covers testnet4
+      # address prefixes, and the RPC target/cookie must follow the testnet4 node
+      environment:
+        NETWORK: "testnet"
+        BITCOIN_RPC_PORT: "48332"
+        BITCOIN_RPC_COOKIEFILE: "/home/bitcoin/.bitcoin/testnet4/.cookie"
+      volumes:
+        - bitcoin_data:/home/bitcoin/.bitcoin:ro
+        - ./public-pool/.env:/public-pool/.env
+      ports:
+        - 3333:3333
+        - 3334:3334
+
+    btctrack:
+      image: 4324363/btctrack:v1.4-arm64
+      container_name: btctrack
+      cap_drop: [ALL]
+      security_opt: ["no-new-privileges:true"]
+      pids_limit: 200
+      restart: unless-stopped
+      ports:
+        - "8501:8501"
+      # Runtime config — every value has a default, override by setting the var
+      # in your shell before `docker compose up`. BTCTRACK_DB_PATH is baked into
+      # the image (Dockerfile) and tied to the ./data volume mount below.
+      environment:
+        ELECTRUM_HOST: ${ELECTRUM_HOST:-electrs}
+        ELECTRUM_PORT: ${ELECTRUM_PORT:-50001}
+        ELECTRUM_USE_SSL: ${ELECTRUM_USE_SSL:-false}
+        BASE_CURRENCY: ${BASE_CURRENCY:-CHF}
+        GAP_LIMIT: ${GAP_LIMIT:-20}
+      volumes:
+        - btctrack_data:/app/data
 
 networks:
   core:
@@ -179,3 +297,4 @@ volumes:
     mempool_db:
     grafana_data:
     prometheus_data:
+    btctrack_data:

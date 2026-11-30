@@ -1,0 +1,59 @@
+# Testnet4 private mode: routes all Bitcoin P2P traffic through Tor so peers
+# never see your public IP. LAN access to electrs, mempool, grafana etc. is
+# unchanged.
+#
+# This is an overlay on docker-compose-testnet4.yml and MUST be used together
+# with it, testnet4 file first:
+#   docker compose -f docker-compose-testnet4.yml -f docker-compose-testnet4.private.yml up -d
+# Testnet4 alone is a clearnet node. To make this pair the default, set
+# COMPOSE_FILE in .env (see .env.example).
+#
+# The bitcoin `command:` here replaces the one in docker-compose-testnet4.yml
+# (compose replaces lists, it does not append), so the testnet4 chain flags are
+# repeated below. The onion port is 48334 = testnet4 P2P port 48333 + 1, which
+# is what Core would derive as its default onion target anyway; it is written
+# out because -bind=...=onion is given explicitly.
+
+services:
+    bitcoin:
+        command:
+          - "-printtoconsole"
+          - "-testnet4"
+          - "-rpcbind=0.0.0.0"
+          - "-rpcport=48332"
+          - "-rpcallowip=172.28.0.0/24" # Core network only (subnet defined in docker-compose-testnet4.yml)
+          - "-txindex=1"
+          - "-proxy=127.0.0.1:9050"     # All outbound P2P through Tor
+          - "-onion=127.0.0.1:9050"
+          - "-onlynet=onion"            # Never connect to peers over clearnet
+          - "-listen=1"
+          - "-bind=0.0.0.0:48333"       # Still reachable by electrs on the docker network
+          - "-bind=0.0.0.0:48334=onion" # Inbound connections from the onion service
+          - "-listenonion=1"            # Re-enables what the testnet4 base file turns off
+          - "-torcontrol=127.0.0.1:9051"
+          - "-torpassword=${TOR_CONTROL_PASSWORD:?Set TOR_CONTROL_PASSWORD in .env}"
+          - "-discover=0"               # Don't advertise local/public IPs
+          - "-dnsseed=0"                # No clearnet DNS lookups, use built-in onion seeds
+          - "-rest=1"
+
+    tor:
+      build: ./docker/tor
+      container_name: tor
+      restart: always
+      # Runs as the unprivileged tor user (USER in the Dockerfile), needs no caps
+      cap_drop: [ALL]
+      read_only: true
+      security_opt: ["no-new-privileges:true"]
+      pids_limit: 100
+      # Share bitcoind's network namespace so SOCKS (9050) and control (9051)
+      # listen on 127.0.0.1 only: reachable by bitcoind, not by other containers.
+      network_mode: "service:bitcoin"
+      depends_on:
+        - bitcoin
+      environment:
+        TOR_CONTROL_PASSWORD: ${TOR_CONTROL_PASSWORD:?Set TOR_CONTROL_PASSWORD in .env}
+      volumes:
+        - tor_data:/var/lib/tor # Keeps the onion address stable across restarts
+
+volumes:
+    tor_data:
